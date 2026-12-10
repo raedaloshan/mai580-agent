@@ -1,7 +1,8 @@
-from app.llm import model
-from app.state import State
 from typing import Literal
 from pydantic import BaseModel, Field
+from langchain_core.messages import AIMessage, SystemMessage, trim_messages
+from app.llm import model
+from app.state import State
 
 #--------------------
 from app.tools import TOOLS
@@ -9,9 +10,18 @@ from app.tools import TOOLS
 model_with_tools = model.bind_tools(TOOLS)
 
 
+# Stage 6: how many past messages the model sees. token_counter=len counts
+# messages, not tokens. Set to 0 to turn trimming off (used in the experiment).
+MAX_HISTORY = 20
+
+
 def agent(state: State) -> dict:
     system = SystemMessage("You are an academic advisor. Use tools for course facts and arithmetic.")
-    return {"messages": [model_with_tools.invoke([system] + state["messages"])]}
+    history = state["messages"]
+    if MAX_HISTORY:
+        history = trim_messages(history, strategy="last", max_tokens=MAX_HISTORY,
+                                token_counter=len, start_on="human", include_system=True)
+    return {"messages": [model_with_tools.invoke([system] + history)]}
 
 
 def final_answer(state: State) -> dict:
@@ -46,8 +56,6 @@ def call_model(state: State) -> dict:
     reply = model.invoke(state["messages"])
     return {"messages": [reply]}          # an update, not the whole state
 
-
-from langchain_core.messages import AIMessage, SystemMessage
 
 def analyze(state: State) -> dict:
     prompt = SystemMessage(
