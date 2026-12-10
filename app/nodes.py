@@ -1,8 +1,9 @@
 from typing import Literal
 from pydantic import BaseModel, Field
 from langchain_core.messages import AIMessage, SystemMessage, trim_messages
+from langgraph.runtime import Runtime
 from app.llm import model
-from app.state import State
+from app.state import State, Context
 
 #--------------------
 from app.tools import TOOLS
@@ -16,7 +17,11 @@ MAX_HISTORY = 20
 
 
 def agent(state: State) -> dict:
-    system = SystemMessage("You are an academic advisor. Use tools for course facts and arithmetic.")
+    profile = state.get("profile") or "nothing known yet"
+    system = SystemMessage(
+        "You are an academic advisor. Use tools for course facts and arithmetic.\n"
+        f"What you know about this student from earlier conversations: {profile}"
+    )
     history = state["messages"]
     if MAX_HISTORY:
         history = trim_messages(history, strategy="last", max_tokens=MAX_HISTORY,
@@ -26,6 +31,47 @@ def agent(state: State) -> dict:
 
 def final_answer(state: State) -> dict:
     return {"messages": [model.invoke(state["messages"])]}
+
+# ------------------ Stage 7: long-term memory ------------------
+
+class Profile(BaseModel):
+    programme: str | None = None
+    completed: list[str] = []
+    preferences: list[str] = []
+
+
+extractor = model.with_structured_output(Profile)
+
+
+def _namespace(runtime: Runtime[Context]):
+    """("students", user_id), or None when the app passed no user (memory off)."""
+    if runtime.context is None:
+        return None
+    return ("students", runtime.context.user_id)
+
+
+def load_profile(state: State, runtime: Runtime[Context]) -> dict:
+    ns = _namespace(runtime)
+    if ns is None:
+        return {"profile": {}}
+    item = runtime.store.get(ns, "profile")
+    return {"profile": item.value if item else {}}   # the agent adds it to its system prompt
+
+
+def remember(state: State, runtime: Runtime[Context]) -> dict:
+    ns = _namespace(runtime)
+    if ns is None:
+        return {}
+    old = runtime.store.get(ns, "profile")
+    # Only the conversation text: a ToolMessage without its tool call would be rejected by the API.
+    chat = [m for m in state["messages"]
+            if m.type == "human" or (m.type == "ai" and not m.tool_calls)][-6:]
+    new = extractor.invoke([SystemMessage(
+        f"Current profile: {old.value if old else {}}. Update it with any new facts "
+        "the student stated. Keep existing facts unless the student corrected them.")]
+        + chat)
+    runtime.store.put(ns, "profile", new.model_dump())
+    return {}
 
 #--------------------
 

@@ -1,37 +1,44 @@
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
-from langgraph.graph import StateGraph, START
+from langgraph.graph import StateGraph, START, END
 from langgraph.prebuilt import ToolNode, tools_condition
-from app.state import State
+from langgraph.store.memory import InMemoryStore
+from app.state import State, Context
 from app.tools import TOOLS
-from app.nodes import agent
+from app.nodes import agent, load_profile, remember
 
 
-def build_graph(checkpointer=None):
+def build_graph(checkpointer=None, store=None):
     """Build the agent graph.
 
-    checkpointer=None  -> in-memory checkpointer (default, Stage 6)
-    checkpointer=saver -> any saver, e.g. SqliteSaver for persistence
-    checkpointer=False -> no memory at all (used in the Stage 6 experiment)
+    checkpointer: None -> InMemorySaver (Stage 6), a saver such as SqliteSaver, or False for no memory.
+    store:        None -> InMemoryStore (Stage 7, long-term memory per user).
     """
-    builder = StateGraph(State)
+    builder = StateGraph(State, context_schema=Context)
+    builder.add_node("load_profile", load_profile)
     builder.add_node("agent", agent)
     builder.add_node("tools", ToolNode(TOOLS))
+    builder.add_node("remember", remember)
 
-    builder.add_edge(START, "agent")
-    builder.add_conditional_edges("agent", tools_condition)   # -> "tools" or END
+    builder.add_edge(START, "load_profile")
+    builder.add_edge("load_profile", "agent")
+    # tool call -> "tools"; final answer -> "remember" (instead of END)
+    builder.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: "remember"})
     builder.add_edge("tools", "agent")
+    builder.add_edge("remember", END)
 
     if checkpointer is None:
         checkpointer = InMemorySaver()
-    return builder.compile(checkpointer=checkpointer)
+    if store is None:
+        store = InMemoryStore()
+    return builder.compile(checkpointer=checkpointer, store=store)
 
 
-def run_graph(graph, inputs, config=None):
-    """Invoke with a step budget. config carries the thread_id."""
+def run_graph(graph, inputs, config=None, context=None):
+    """Invoke with a step budget. config carries the thread_id, context the user_id."""
     config = {**(config or {}), "recursion_limit": 12}
     try:
-        return graph.invoke(inputs, config)
+        return graph.invoke(inputs, config, context=context)
     except GraphRecursionError:
         return {"messages": [AIMessage("I could not finish this request within my step budget.")]}
