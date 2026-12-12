@@ -6,7 +6,8 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.store.memory import InMemoryStore
 from app.state import State, Context
 from app.tools import TOOLS
-from app.nodes import agent, load_profile, remember
+from app.nodes import (agent, load_profile, remember, classify, route_after_classify,
+                       retrieve, grounded_answer)
 
 
 def build_graph(checkpointer=None, store=None):
@@ -17,13 +18,21 @@ def build_graph(checkpointer=None, store=None):
     """
     builder = StateGraph(State, context_schema=Context)
     builder.add_node("load_profile", load_profile)
+    builder.add_node("classify", classify)
+    builder.add_node("retrieve", retrieve)
+    builder.add_node("grounded_answer", grounded_answer)
     builder.add_node("agent", agent)
     builder.add_node("tools", ToolNode(TOOLS))
     builder.add_node("remember", remember)
 
     builder.add_edge(START, "load_profile")
-    builder.add_edge("load_profile", "agent")
-    # tool call -> "tools"; final answer -> "remember" (instead of END)
+    builder.add_edge("load_profile", "classify")
+    # Stage 8: policy -> workflow RAG; everything else -> tool agent (agentic RAG via search_policies)
+    builder.add_conditional_edges("classify", route_after_classify,
+                                  {"retrieve": "retrieve", "agent": "agent"})
+    builder.add_edge("retrieve", "grounded_answer")
+    builder.add_edge("grounded_answer", "remember")
+    # tool call -> "tools"; final answer -> "remember"
     builder.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: "remember"})
     builder.add_edge("tools", "agent")
     builder.add_edge("remember", END)

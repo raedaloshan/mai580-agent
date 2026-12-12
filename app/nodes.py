@@ -4,6 +4,7 @@ from langchain_core.messages import AIMessage, SystemMessage, trim_messages
 from langgraph.runtime import Runtime
 from app.llm import model
 from app.state import State, Context
+from app.rag import retrieve_docs
 
 #--------------------
 from app.tools import TOOLS
@@ -19,7 +20,8 @@ MAX_HISTORY = 20
 def agent(state: State) -> dict:
     profile = state.get("profile") or "nothing known yet"
     system = SystemMessage(
-        "You are an academic advisor. Use tools for course facts and arithmetic.\n"
+        "You are an academic advisor. Use tools for course facts and arithmetic. "
+        "For university rules, use search_policies and cite the source file as [source].\n"
         f"What you know about this student from earlier conversations: {profile}"
     )
     history = state["messages"]
@@ -87,12 +89,19 @@ classifier = model.with_structured_output(Classification)
 
 def classify(state: State) -> dict:
     system = SystemMessage(
-        "Classify the student's latest request. "
+        "Classify the student's latest request (the last human message). "
         "policy = university rules; course_info = a specific course; "
         "gpa = grade calculations; planning = choosing future courses; other = anything else."
     )
-    result = classifier.invoke([system] + state["messages"])
+    chat = [m for m in state["messages"]
+            if m.type == "human" or (m.type == "ai" and not m.tool_calls)][-6:]
+    result = classifier.invoke([system] + chat)
     return {"intent": result.intent}
+
+
+def route_after_classify(state: State) -> str:
+    """Stage 8: policy questions go to workflow RAG, everything else to the tool agent."""
+    return "retrieve" if state["intent"] == "policy" else "agent"
 
 
 def route_by_intent(state: State) -> str:
@@ -150,3 +159,19 @@ def answer_general(state: State) -> dict:
                           "and general student questions.")
 
 
+
+
+# ------------------ Stage 8: workflow RAG ------------------
+
+def retrieve(state: State) -> dict:
+    return {"retrieved_docs": retrieve_docs(state["messages"][-1].content)}
+
+
+def grounded_answer(state: State) -> dict:
+    context = "\n\n".join(f"[{d['source']}] {d['text']}" for d in state["retrieved_docs"])
+    system = SystemMessage(
+        "Answer ONLY from the sources below. Cite every claim as [source]. "
+        "If the sources do not contain the answer, say you do not know.\n\n" + context)
+    history = trim_messages(state["messages"], strategy="last", max_tokens=MAX_HISTORY or 1000,
+                            token_counter=len, start_on="human", include_system=True)
+    return {"messages": [model.invoke([system] + history)]}

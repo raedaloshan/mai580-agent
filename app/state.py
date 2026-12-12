@@ -11,6 +11,7 @@ class State(TypedDict, total=False):
     draft: str         # Stage 2: first answer before review
     intent: str       # Stage 3: what the user is really asking
     profile: dict      # Stage 7: long-term facts about the student, loaded from the store
+    retrieved_docs: list[dict]   # Stage 8: policy passages found by retrieval
     # later stages add fields here — never create a second state class
 
 

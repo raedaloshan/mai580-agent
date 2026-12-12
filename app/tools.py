@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from langchain_core.tools import tool
+from app.rag import search_policies
 
 CATALOGUE = json.loads((Path(__file__).resolve().parent.parent / "data" / "catalogue.json").read_text())
 POINTS = {"A": 4.0, "B+": 3.5, "B": 3.0, "C+": 2.5, "C": 2.0, "D+": 1.5, "D": 1.0, "F": 0.0}
@@ -44,3 +45,4 @@ def list_eligible_courses(completed: list[str]) -> list[str]:
 
 
 TOOLS = [calculate_gpa, get_course, check_prerequisites, get_timetable, list_eligible_courses]
+TOOLS.append(search_policies)   # Stage 8: agentic RAG
