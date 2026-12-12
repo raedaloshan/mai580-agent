@@ -1,3 +1,12 @@
+"""Stage 10: each architecture is its own compiled subgraph sharing State.
+
+    START -> load_profile -> classify_complexity -> simple      -> direct_answer -> remember -> END
+                                                 -> predictable -> workflow      ->
+                                                 -> complex     -> planner       ->
+
+build_graph(architecture=...) also builds the comparison versions:
+"direct" (LLM only), "workflow" (workflow only), "agent" (ReAct agent only), "hybrid" (default).
+"""
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
@@ -6,10 +15,12 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.store.memory import InMemoryStore
 from app.state import State, Context
 from app.tools import TOOLS
-from app.nodes import (agent, load_profile, remember, classify, route_after_classify,
-                       retrieve, grounded_answer)
+from app.nodes import (agent, load_profile, remember, retrieve, grounded_answer,
+                       classify_complexity, route_by_complexity, route_workflow, lookup, direct_llm)
 from app.planning import planner, make_executor, replanner, should_continue
 
+
+# ---------------- subgraph builders ----------------
 
 def build_agent_graph():
     """Stage 5 ReAct agent (agent <-> tools), compiled without a checkpointer."""
@@ -19,6 +30,27 @@ def build_agent_graph():
     builder.add_edge(START, "agent")
     builder.add_conditional_edges("agent", tools_condition)
     builder.add_edge("tools", "agent")
+    return builder.compile()
+
+
+def build_workflow_graph():
+    """Predictable requests, fixed pipelines.
+
+    policy -> retrieve -> grounded_answer            (Stage 8 workflow RAG)
+    other  -> lookup (forced tool call) -> tools -> agent <-> tools   (look up first, then answer)
+    """
+    builder = StateGraph(State)
+    builder.add_node("retrieve", retrieve)
+    builder.add_node("grounded_answer", grounded_answer)
+    builder.add_node("lookup", lookup)
+    builder.add_node("tools", ToolNode(TOOLS))
+    builder.add_node("agent", agent)
+    builder.add_conditional_edges(START, route_workflow, {"retrieve": "retrieve", "lookup": "lookup"})
+    builder.add_edge("retrieve", "grounded_answer")
+    builder.add_edge("grounded_answer", END)
+    builder.add_edge("lookup", "tools")
+    builder.add_edge("tools", "agent")
+    builder.add_conditional_edges("agent", tools_condition)
     return builder.compile()
 
 
@@ -35,53 +67,70 @@ def build_planning_graph(react_graph):
     return builder.compile()
 
 
-def make_plan_and_execute(planning_graph):
-    """A node that runs the planning graph on the latest request only.
+def build_planner_node(planning_graph):
+    """The planner subgraph runs on the latest request only, with a fresh plan/past_steps.
 
-    It starts the sub-flow with a fresh plan/past_steps every time, so results from
-    an earlier request in the same thread are not mixed in, and returns only the answer.
+    It is wrapped instead of added directly because past_steps uses operator.add:
+    added directly, steps from earlier requests in the same thread would pile up.
     """
-    def plan_and_execute(state: State) -> dict:
+    def planner_node(state: State) -> dict:
         inputs = {"messages": [state["messages"][-1]], "profile": state.get("profile", {})}
         try:
             out = planning_graph.invoke(inputs, {"recursion_limit": 30})
         except GraphRecursionError:
             return {"messages": [AIMessage("I could not finish this plan within my step budget.")]}
         return {"messages": [out["messages"][-1]]}
-    return plan_and_execute
+    return planner_node
 
 
-def build_graph(checkpointer=None, store=None):
-    """Build the full agent graph.
+# ---------------- full system ----------------
 
-    checkpointer: None -> InMemorySaver (Stage 6), a saver such as SqliteSaver, or False for no memory.
-    store:        None -> InMemoryStore (Stage 7, long-term memory per user).
+ARCHITECTURES = ("hybrid", "direct", "workflow", "agent")
+
+
+def build_graph(checkpointer=None, store=None, architecture="hybrid"):
+    """Build the system.
+
+    checkpointer: None -> InMemorySaver, a saver such as SqliteSaver, or False for no memory.
+    store:        None -> InMemoryStore (long-term memory per user).
+    architecture: "hybrid" (default), or a single architecture for comparison.
     """
     react_graph = build_agent_graph()
-    planning_graph = build_planning_graph(react_graph)
 
     builder = StateGraph(State, context_schema=Context)
     builder.add_node("load_profile", load_profile)
-    builder.add_node("classify", classify)
-    builder.add_node("retrieve", retrieve)
-    builder.add_node("grounded_answer", grounded_answer)
-    builder.add_node("plan_and_execute", make_plan_and_execute(planning_graph))
-    builder.add_node("agent", agent)
-    builder.add_node("tools", ToolNode(TOOLS))
     builder.add_node("remember", remember)
-
     builder.add_edge(START, "load_profile")
-    builder.add_edge("load_profile", "classify")
-    # policy -> workflow RAG; planning -> plan-and-execute; everything else -> tool agent
-    builder.add_conditional_edges("classify", route_after_classify,
-                                  {"retrieve": "retrieve", "plan_and_execute": "plan_and_execute",
-                                   "agent": "agent"})
-    builder.add_edge("retrieve", "grounded_answer")
-    builder.add_edge("grounded_answer", "remember")
-    builder.add_edge("plan_and_execute", "remember")
-    builder.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: "remember"})
-    builder.add_edge("tools", "agent")
     builder.add_edge("remember", END)
+
+    if architecture == "hybrid":
+        builder.add_node("classify_complexity", classify_complexity)
+        # simple: one ReAct pass. A tool-less LLM would invent course facts such as SE 444's credits.
+        builder.add_node("direct_answer", react_graph)              # compiled graph used as a node
+        builder.add_node("workflow", build_workflow_graph())
+        builder.add_node("planner", build_planner_node(build_planning_graph(react_graph)))
+        builder.add_edge("load_profile", "classify_complexity")
+        builder.add_conditional_edges("classify_complexity", route_by_complexity,
+                                      {"direct_answer": "direct_answer", "workflow": "workflow",
+                                       "planner": "planner"})
+        for node in ("direct_answer", "workflow", "planner"):
+            builder.add_edge(node, "remember")
+    elif architecture == "direct":
+        builder.add_node("direct_llm", direct_llm)
+        builder.add_edge("load_profile", "direct_llm")
+        builder.add_edge("direct_llm", "remember")
+    elif architecture == "workflow":
+        builder.add_node("classify_complexity", classify_complexity)   # sets the intent
+        builder.add_node("workflow", build_workflow_graph())
+        builder.add_edge("load_profile", "classify_complexity")
+        builder.add_edge("classify_complexity", "workflow")
+        builder.add_edge("workflow", "remember")
+    elif architecture == "agent":
+        builder.add_node("agent", react_graph)
+        builder.add_edge("load_profile", "agent")
+        builder.add_edge("agent", "remember")
+    else:
+        raise ValueError(f"architecture must be one of {ARCHITECTURES}")
 
     if checkpointer is None:
         checkpointer = InMemorySaver()

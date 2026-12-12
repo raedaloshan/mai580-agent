@@ -15,6 +15,7 @@ class State(TypedDict, total=False):
     retrieved_docs: list[dict]   # Stage 8: policy passages found by retrieval
     plan: list[str]                                              # Stage 9: steps still to do
     past_steps: Annotated[list[tuple[str, str]], operator.add]   # Stage 9: (step, result) pairs done
+    complexity: str    # Stage 10: simple / predictable / complex
     # later stages add fields here — never create a second state class
 
 

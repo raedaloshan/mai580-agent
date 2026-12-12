@@ -181,3 +181,80 @@ def grounded_answer(state: State) -> dict:
     history = trim_messages(state["messages"], strategy="last", max_tokens=MAX_HISTORY or 1000,
                             token_counter=len, start_on="human", include_system=True)
     return {"messages": [model.invoke([system] + history)]}
+
+
+# ------------------ Stage 10: hybrid architecture ------------------
+
+Level = Literal["simple", "predictable", "complex"]
+
+
+class Complexity(BaseModel):
+    level: Level = Field(description="How much machinery the request needs")
+    intent: Intent = Field(description="The single best topic category for the request")
+
+
+complexity_classifier = model.with_structured_output(Complexity)
+
+
+def classify_complexity(state: State) -> dict:
+    """One structured call sets both the complexity level (for routing) and the intent."""
+    system = SystemMessage(
+        "Classify the student's latest request (the last human message).\n\n"
+        "level:\n"
+        "- simple = one fact or a short exchange: what a course is, how many credits it has, "
+        "a greeting, or the student telling you something about themselves.\n"
+        "- predictable = a known fixed procedure with a clear answer: looking up a course and "
+        "checking whether the student can register for it, calculating a GPA, or answering a "
+        "question about university rules. Several steps are still predictable if the procedure "
+        "is fixed.\n"
+        "- complex = an open-ended task with no fixed procedure: planning one or more semesters, "
+        "or choosing courses under several constraints.\n\n"
+        "intent:\n"
+        "- course_info = a specific course, including its prerequisites and whether the student "
+        "can take it given the courses they completed.\n"
+        "- policy = general university rules (withdrawal, credit load, attendance, grading, ...), "
+        "not about one specific course.\n"
+        "- gpa = grade calculations; planning = building a course plan; other = anything else.\n\n"
+        "Examples:\n"
+        "\"What is SE 444?\" -> simple, course_info\n"
+        "\"Look up SE 444 and check if I can take it. I completed SE 301.\" -> predictable, course_info\n"
+        "\"Can I register for SE 490? I finished SE 401.\" -> predictable, course_info\n"
+        "\"Can I withdraw after week 10?\" -> predictable, policy\n"
+        "\"What is my GPA with A in 3 credits and B in 4?\" -> predictable, gpa\n"
+        "\"Plan my next two semesters.\" -> complex, planning"
+    )
+    chat = [m for m in state["messages"]
+            if m.type == "human" or (m.type == "ai" and not m.tool_calls)][-6:]
+    result = complexity_classifier.invoke([system] + chat)
+    return {"complexity": result.level, "intent": result.intent}
+
+
+def route_by_complexity(state: State) -> str:
+    return {"simple": "direct_answer", "predictable": "workflow",
+            "complex": "planner"}[state["complexity"]]
+
+
+def route_workflow(state: State) -> str:
+    """Inside the workflow subgraph: policy -> RAG pipeline, anything else -> lookup pipeline."""
+    return "retrieve" if state.get("intent") == "policy" else "lookup"
+
+
+lookup_model = model.bind_tools(TOOLS, tool_choice="any")   # must call at least one tool
+
+
+def lookup(state: State) -> dict:
+    """Workflow step 1: always look the facts up with a tool before answering."""
+    system = SystemMessage("You are an academic advisor. Call the tools needed to answer the "
+                           f"request. Student profile: {state.get('profile') or 'unknown'}")
+    history = trim_messages(state["messages"], strategy="last", max_tokens=MAX_HISTORY or 1000,
+                            token_counter=len, start_on="human", include_system=True)
+    return {"messages": [lookup_model.invoke([system] + history)]}
+
+
+def direct_llm(state: State) -> dict:
+    """Comparison version 'direct LLM': one model call, no tools, no retrieval."""
+    system = SystemMessage("You are an academic advisor. Answer directly. "
+                           f"Student profile: {state.get('profile') or 'unknown'}")
+    history = trim_messages(state["messages"], strategy="last", max_tokens=MAX_HISTORY or 1000,
+                            token_counter=len, start_on="human", include_system=True)
+    return {"messages": [model.invoke([system] + history)]}
