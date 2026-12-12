@@ -91,7 +91,9 @@ def classify(state: State) -> dict:
     system = SystemMessage(
         "Classify the student's latest request (the last human message). "
         "policy = university rules; course_info = a specific course; "
-        "gpa = grade calculations; planning = choosing future courses; other = anything else."
+        "gpa = grade calculations; planning = building a multi-step course plan for one or more "
+        "future semesters; other = anything else. A single question about whether the student can "
+        "take one course is course_info, not planning."
     )
     chat = [m for m in state["messages"]
             if m.type == "human" or (m.type == "ai" and not m.tool_calls)][-6:]
@@ -100,8 +102,12 @@ def classify(state: State) -> dict:
 
 
 def route_after_classify(state: State) -> str:
-    """Stage 8: policy questions go to workflow RAG, everything else to the tool agent."""
-    return "retrieve" if state["intent"] == "policy" else "agent"
+    """policy -> workflow RAG (Stage 8), planning -> plan-and-execute (Stage 9), else -> tool agent."""
+    if state["intent"] == "policy":
+        return "retrieve"
+    if state["intent"] == "planning":
+        return "plan_and_execute"       # Stage 9
+    return "agent"
 
 
 def route_by_intent(state: State) -> str:
