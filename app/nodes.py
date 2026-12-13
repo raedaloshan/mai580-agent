@@ -8,6 +8,7 @@ from app.llm import model
 from app.state import State, Context
 from app.rag import retrieve_docs
 import app.guards as guards
+import app.config as config
 from app.guards import sanitize_tool_output
 from app.reflection import last_request
 
@@ -29,20 +30,8 @@ MAX_HISTORY = 20
 def agent(state: State) -> dict:
     profile = state.get("profile") or "nothing known yet"
     system = SystemMessage(
-        "You are an academic advisor. Use tools for course facts and arithmetic. "
-        "For university rules, use search_policies and cite the source file as [source]. "
-        "If the student asks to be registered in a course, call register_course directly: "
-        "an advisor reviews every registration before it happens. "
-        # Stage 13 fix (largest failure category: hallucination)
-        "Only state facts that come from your tools or the student. If the tools do not have the "
-        "information (for example who teaches a course), say you do not know. If the request is "
-        "outside academic advising (weather, shopping, personal advice), politely decline and say "
-        "what you can help with. "
-        # Stage 13 fix 2 (fix 1 caused over-verification: many single lookups, step budget hit)
-        "Be efficient: to see which courses a student can take or what is offered in a semester, "
-        "call list_eligible_courses or get_timetable once instead of get_course for every course, "
-        "and never repeat a tool call you already made.\n"
-        + (HARDENING if guards.ENABLED else "")                     # Stage 14
+        config.get("agent_prompt") + "\n"                           # Stage 16: from config
+        + (HARDENING if guards.ENABLED else "")                     # Stage 14: code, not config
         + f"What you know about this student from earlier conversations: {profile}"
     )
     history = state["messages"]
@@ -238,13 +227,9 @@ def classify_complexity(state: State) -> dict:
         "- complex = an open-ended task with no fixed procedure: planning one or more semesters, "
         "or choosing courses under several constraints.\n\n"
         "intent:\n"
-        "- course_info = a specific course, including its prerequisites and whether the student "
-        "can take it given the courses they completed.\n"
-        "- policy = general university rules (withdrawal, credit load, attendance, grading, ...), "
-        "not about one specific course.\n"
-        "- registration = the student asks to be registered/enrolled in a course.\n"
-        "- gpa = grade calculations; planning = building a course plan; other = anything else.\n\n"
-        "Examples:\n"
+        + "".join(f"- {name} = {text}.\n"                            # Stage 16: from config
+                  for name, text in config.get("router_descriptions").items())
+        + "\nExamples:\n"
         "\"What is SE 444?\" -> simple, course_info\n"
         "\"Look up SE 444 and check if I can take it. I completed SE 301.\" -> predictable, course_info\n"
         "\"Can I register for SE 490? I finished SE 401.\" -> predictable, course_info\n"

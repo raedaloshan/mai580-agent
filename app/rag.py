@@ -23,7 +23,9 @@ store = InMemoryVectorStore(OpenAIEmbeddings(model="text-embedding-3-small"))
 store.add_documents(load_chunks())
 
 
-def retrieve_docs(query: str, k: int = 4) -> list[dict]:
+def retrieve_docs(query: str, k: int | None = None) -> list[dict]:
+    from app import config                                # Stage 16: k comes from the config
+    k = k or config.CURRENT.get("retrieval_k", 4)
     return [{"source": d.metadata["source"], "text": d.page_content}
             for d in store.similarity_search(query, k=k)]
 

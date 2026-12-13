@@ -16,9 +16,10 @@ from pydantic import BaseModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.config import get_stream_writer
 from app.llm import model
+import app.config as config
 
 ENABLED = True
-MAX_RETRIES = 2
+MAX_RETRIES = 2   # default; Stage 16 reads max_retries from the config
 
 
 class Check(BaseModel):
@@ -59,7 +60,7 @@ def validate(state) -> dict:
 def route_after_validate(state) -> str:
     if state["evaluation_score"] == 1.0:
         return "respond"
-    if state.get("retry_count", 0) < MAX_RETRIES:
+    if state.get("retry_count", 0) < config.CURRENT.get("max_retries", MAX_RETRIES):
         return "add_critique"
     return "abstain"
 

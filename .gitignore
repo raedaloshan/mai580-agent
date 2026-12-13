@@ -9,3 +9,8 @@ memory.db*
 
 # Stage 12: run traces (contain student inputs, stay local)
 eval/traces*.jsonl
+
+# Stage 16: scratch candidate files (deployed versions are kept)
+config/candidate.json
+eval/results_candidate.json
+eval/attack_results_candidate.json

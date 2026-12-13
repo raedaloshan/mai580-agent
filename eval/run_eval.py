@@ -101,10 +101,14 @@ def categorise(case, row, out) -> str | None:
     return "hallucination"   # right route and tools, wrong answer; check args by hand ("bad arguments")
 
 
-def evaluate_once(version, run_no, cases, workers):
-    guards.ENABLED = version in GUARDED
-    reflection.ENABLED = version in REFLECTING
-    graph = build_graph(architecture=VERSIONS[version])
+def evaluate_once(version, run_no, cases, workers, config=None):
+    # Stage 16: any name that is not a stage version is a config version (v001, candidate, ...)
+    # and runs the full current system (hybrid + guards + reflection) with that config.
+    guards.ENABLED = version in GUARDED or version not in VERSIONS
+    reflection.ENABLED = version in REFLECTING or version not in VERSIONS
+    graph = build_graph(architecture=VERSIONS.get(version, "hybrid"),
+                        config=config if config is not None else
+                        (version if version not in VERSIONS else None))
 
     def one(case):
         try:
@@ -164,11 +168,11 @@ def summarise(rows):
     return out
 
 
-def evaluate(version: str, runs: int = 3, workers: int = 4):
+def evaluate(version: str, runs: int = 3, workers: int = 4, config=None):
     cases = [json.loads(line) for line in open(TESTSET) if line.strip()]
     all_runs = []
     for run_no in range(1, runs + 1):
-        rows = evaluate_once(version, run_no, cases, workers)
+        rows = evaluate_once(version, run_no, cases, workers, config)
         all_runs.append({"run": run_no, "summary": summarise(rows), "rows": rows})
     mean, spread = {}, {}
     for k in METRICS:
@@ -176,7 +180,7 @@ def evaluate(version: str, runs: int = 3, workers: int = 4):
         mean[k] = round(statistics.mean(values), 4) if values else None
         spread[k] = round(statistics.stdev(values), 4) if len(values) > 1 else 0.0
     failures = Counter(r["category"] for run in all_runs for r in run["rows"] if r["category"])
-    result = {"version": version, "architecture": VERSIONS[version], "runs": runs,
+    result = {"version": version, "architecture": VERSIONS.get(version, "hybrid"), "runs": runs,
               "cases": len(cases), "mean": mean, "spread_stdev": spread,
               "failure_categories": dict(failures.most_common()), "per_run": all_runs}
     with open(ROOT / "eval" / f"results_{version}.json", "w") as f:
@@ -200,7 +204,8 @@ def print_table(results):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("versions", nargs="+", choices=sorted(VERSIONS))
+    parser.add_argument("versions", nargs="+",
+                        help=f"{sorted(VERSIONS)} or a config version such as v001")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()

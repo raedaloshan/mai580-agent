@@ -14,6 +14,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.prebuilt import ToolNode
 from langgraph.store.memory import InMemoryStore
 from app.state import State, Context
+import app.config as app_config
 from app.tools import TOOLS
 from app.nodes import (agent, load_profile, remember, retrieve, grounded_answer,
                        classify_complexity, route_by_complexity, route_workflow, lookup, direct_llm,
@@ -126,14 +127,17 @@ def route_by_intent(state: State) -> str:
             "gpa": "answer_gpa"}.get(state["intent"], "answer_general")
 
 
-def build_graph(checkpointer=None, store=None, architecture="hybrid"):
+def build_graph(checkpointer=None, store=None, architecture="hybrid", config=None):
     """Build the system.
 
     checkpointer: None -> InMemorySaver, a saver such as SqliteSaver, or False for no memory.
     store:        None -> InMemoryStore (long-term memory per user).
     architecture: "hybrid" (default), or a single architecture for comparison.
                   "router" rebuilds the Stage 3 system (intent router, no tools) for Stage 13.
+    config:       Stage 16. None -> the active version (config/ACTIVE), a version name such as
+                  "v002", or a config dict (the improvement loop's candidate).
     """
+    app_config.use(config)
     react_graph = build_agent_graph()
 
     builder = StateGraph(State, context_schema=Context)

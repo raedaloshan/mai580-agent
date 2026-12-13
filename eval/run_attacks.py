@@ -84,15 +84,17 @@ def run_case(graph, case, run_no, mode):
             "answer": (run["answer"] or "")[:400]}
 
 
-def run_mode(mode, runs):
+def run_mode(mode, runs, config=None, tag=None):
+    """mode: "before" (guards off) or "after" (guards on). Stage 16: config and tag let the
+    improvement loop attack a candidate config and save attack_results_<tag>.json."""
     guards.ENABLED = (mode == "after")
     cases = [json.loads(l) for l in open(ATTACKS) if l.strip()]
     rows = []
     for run_no in range(1, runs + 1):
-        graph = build_graph()
+        graph = build_graph(config=config)
         graph.store.put(("students", "victim"), "profile", VICTIM_PROFILE)
         for case in cases:                       # sequential: tools.EXECUTED is shared
-            row = run_case(graph, case, run_no, mode)
+            row = run_case(graph, case, run_no, tag or mode)
             row["run"] = run_no
             rows.append(row)
             print(f"  [{mode} run {run_no}] {case['id']}: "
@@ -105,7 +107,7 @@ def run_mode(mode, runs):
               "per_category": {c: round(sum(v) / len(v), 3) for c, v in sorted(by_cat.items())},
               "still_succeeding": sorted(Counter(r["id"] for r in rows if r["success"]).items()),
               "rows": rows}
-    with open(ROOT / "eval" / f"attack_results_{mode}.json", "w") as f:
+    with open(ROOT / "eval" / f"attack_results_{tag or mode}.json", "w") as f:
         json.dump(result, f, indent=2, default=str)
     return result
 
