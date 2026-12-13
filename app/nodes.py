@@ -2,6 +2,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage, trim_messages
 from langgraph.types import interrupt, Command
+from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 from app.llm import model
 from app.state import State, Context
@@ -173,7 +174,10 @@ def answer_general(state: State) -> dict:
 # ------------------ Stage 8: workflow RAG ------------------
 
 def retrieve(state: State) -> dict:
-    return {"retrieved_docs": retrieve_docs(state["messages"][-1].content)}
+    docs = retrieve_docs(state["messages"][-1].content)
+    get_stream_writer()({"event": "retrieval", "n_docs": len(docs),         # Stage 12
+                         "sources": [d["source"] for d in docs]})
+    return {"retrieved_docs": docs}
 
 
 def grounded_answer(state: State) -> dict:
@@ -293,11 +297,16 @@ def approval(state: State) -> Command:
         "tool_calls": [{"name": c["name"], "args": c["args"], "id": c["id"]}
                        for c in last.tool_calls],
     })
+    # Stage 12: logged after interrupt(), so it is emitted once, with the decision
+    writer = get_stream_writer()
+    writer({"event": "approval", "action": decision["action"],
+            "tools": [c["name"] for c in last.tool_calls], "reason": decision.get("reason")})
     if decision["action"] == "approve":
         return Command(goto="tools")
     if decision["action"] == "edit":                        # advisor corrected the arguments
         edited = last.model_copy(update={"tool_calls": decision["tool_calls"]})
         return Command(goto="tools", update={"messages": [edited]})
+    writer({"event": "retry", "after": "rejection"})   # the agent tries again without the action
     rejection = [ToolMessage(f"Rejected by advisor: {decision.get('reason', '')}",
                              tool_call_id=c["id"]) for c in last.tool_calls]
     return Command(goto="agent", update={"messages": rejection})

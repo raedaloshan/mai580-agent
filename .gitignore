@@ -6,3 +6,6 @@ __pycache__/
 
 # Stage 6: SQLite checkpointer files
 memory.db*
+
+# Stage 12: run traces (contain student inputs, stay local)
+eval/traces.jsonl

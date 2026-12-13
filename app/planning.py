@@ -1,5 +1,6 @@
 from pydantic import BaseModel, Field
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+from langgraph.config import get_stream_writer
 from app.llm import model
 
 
@@ -44,6 +45,8 @@ def replanner(state):
         f"Plan: {state['plan']}\nCompleted: {state['past_steps']}\n"
         "If the request is fully answered, set done=true and write final_answer. "
         "Otherwise list ONLY the remaining steps.")])
+    if not d.done and d.remaining_steps:
+        get_stream_writer()({"event": "replan", "remaining": len(d.remaining_steps)})   # Stage 12
     if d.done or not d.remaining_steps:
         answer = d.final_answer or "\n\n".join(r for _, r in state["past_steps"])
         return {"plan": [], "messages": [AIMessage(answer)]}

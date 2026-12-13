@@ -20,7 +20,8 @@ import uuid
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
-from app.graph import build_graph, run_graph
+from app.graph import build_graph
+from app.monitor import run_traced
 from app.state import Context
 
 
@@ -73,12 +74,22 @@ def ask_decision(request):
         print("please type approve, reject or edit")
 
 
-def handle_interrupts(graph, result, config, context):
-    """Stage 11: while the run is paused, ask for a decision and resume the same thread."""
-    while "__interrupt__" in result:
-        decision = ask_decision(result["__interrupt__"][0].value)
-        result = run_graph(graph, Command(resume=decision), config, context)
-    return result
+def handle_interrupts(graph, run, config, context):
+    """Stage 11: while the run is paused, ask for a decision and resume the same thread.
+    Stage 12: every resume is traced too."""
+    while run.get("interrupt"):
+        decision = ask_decision(run["interrupt"])
+        run = run_traced(graph, Command(resume=decision), config, context)
+    return run
+
+
+def show_answer(run):
+    if run["status"] == "error":
+        print("agent> Sorry, something went wrong:", run["error"][:200])
+    else:
+        print("agent>", run["answer"])
+    print(f"   [{run.get('complexity')}/{run.get('route')} | {run['latency_s']}s | "
+          f"{run['tokens_in'] + run['tokens_out']} tokens | ${run['cost_usd']}]")
 
 
 with SqliteSaver.from_conn_string("memory.db") as saver:
@@ -96,8 +107,8 @@ with SqliteSaver.from_conn_string("memory.db") as saver:
     pending = pending_interrupts(graph, config)          # e.g. after a restart
     if pending:
         print("This thread has a pending approval.")
-        out = handle_interrupts(graph, {"__interrupt__": pending}, config, context)
-        print("agent>", out["messages"][-1].content)
+        run = handle_interrupts(graph, {"interrupt": pending[0].value}, config, context)
+        show_answer(run)
 
     while True:
         question = input("you> ").strip()
@@ -121,6 +132,6 @@ with SqliteSaver.from_conn_string("memory.db") as saver:
             print(f"profile for {user_id} deleted")
             continue
 
-        out = run_graph(graph, {"messages": [HumanMessage(question)]}, config, context)
-        out = handle_interrupts(graph, out, config, context)
-        print("agent>", out["messages"][-1].content)
+        run = run_traced(graph, {"messages": [HumanMessage(question)]}, config, context)
+        run = handle_interrupts(graph, run, config, context)
+        show_answer(run)
