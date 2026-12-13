@@ -8,4 +8,4 @@ __pycache__/
 memory.db*
 
 # Stage 12: run traces (contain student inputs, stay local)
-eval/traces.jsonl
+eval/traces*.jsonl

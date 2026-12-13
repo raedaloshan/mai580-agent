@@ -17,7 +17,8 @@ from app.state import State, Context
 from app.tools import TOOLS
 from app.nodes import (agent, load_profile, remember, retrieve, grounded_answer,
                        classify_complexity, route_by_complexity, route_workflow, lookup, direct_llm,
-                       route_after_agent, approval, register)
+                       route_after_agent, approval, register,
+                       classify, answer_policy, answer_course, answer_gpa, answer_general)
 from app.planning import planner, make_executor, replanner, should_continue
 
 
@@ -96,7 +97,13 @@ def build_planner_node(planning_graph):
 
 # ---------------- full system ----------------
 
-ARCHITECTURES = ("hybrid", "direct", "workflow", "agent")
+ARCHITECTURES = ("hybrid", "direct", "workflow", "agent", "router")
+
+
+def route_by_intent(state: State) -> str:
+    """Stage 3 router: one answer node per intent, no tools."""
+    return {"policy": "answer_policy", "course_info": "answer_course",
+            "gpa": "answer_gpa"}.get(state["intent"], "answer_general")
 
 
 def build_graph(checkpointer=None, store=None, architecture="hybrid"):
@@ -105,6 +112,7 @@ def build_graph(checkpointer=None, store=None, architecture="hybrid"):
     checkpointer: None -> InMemorySaver, a saver such as SqliteSaver, or False for no memory.
     store:        None -> InMemoryStore (long-term memory per user).
     architecture: "hybrid" (default), or a single architecture for comparison.
+                  "router" rebuilds the Stage 3 system (intent router, no tools) for Stage 13.
     """
     react_graph = build_agent_graph()
 
@@ -140,6 +148,15 @@ def build_graph(checkpointer=None, store=None, architecture="hybrid"):
         builder.add_node("agent", react_graph)
         builder.add_edge("load_profile", "agent")
         builder.add_edge("agent", "remember")
+    elif architecture == "router":                                  # Stage 3 version
+        builder.add_node("classify", classify)
+        answers = {"answer_policy": answer_policy, "answer_course": answer_course,
+                   "answer_gpa": answer_gpa, "answer_general": answer_general}
+        for name, fn in answers.items():
+            builder.add_node(name, fn)
+            builder.add_edge(name, "remember")
+        builder.add_edge("load_profile", "classify")
+        builder.add_conditional_edges("classify", route_by_intent, {n: n for n in answers})
     else:
         raise ValueError(f"architecture must be one of {ARCHITECTURES}")
 
