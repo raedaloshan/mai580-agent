@@ -40,7 +40,9 @@ class Verdict(BaseModel):
     reason: str
 
 
-judge = model.with_structured_output(Verdict)
+# Retries ride out short network blips (e.g. Wi-Fi/DNS drops) instead of crashing the run.
+judge = model.with_structured_output(Verdict).with_retry(stop_after_attempt=4,
+                                                         wait_exponential_jitter=True)
 
 
 def judge_answer(question, reference, answer) -> Verdict:
@@ -92,6 +94,18 @@ def evaluate_once(version, run_no, cases, workers):
     graph = build_graph(architecture=VERSIONS[version])
 
     def one(case):
+        try:
+            return score_case(case)
+        except Exception as e:                      # one broken case must not lose the whole run
+            print(f"  [{version} run {run_no}] {case['id']}: ERROR {e!r}"[:200], flush=True)
+            return {"id": case["id"], "input": case["input"], "expected_route": case["route"],
+                    "route": None, "complexity": None, "route_ok": None,
+                    "expected_tools": case["tools"], "called": [], "tools_ok": False,
+                    "extra_calls": 0, "correct": False, "judge_reason": f"harness error: {e!r}",
+                    "answer": None, "status": "error", "latency": 0.0, "cost": 0.0,
+                    "category": "gave up"}
+
+    def score_case(case):
         out = run_case(graph, case, f"eval-{version}-r{run_no}-{case['id']}")
         called = [t["name"] for t in out["tool_calls"]]
         verdict = judge_answer(case["input"], case["reference"], out["answer"])

@@ -25,7 +25,16 @@ def agent(state: State) -> dict:
         "You are an academic advisor. Use tools for course facts and arithmetic. "
         "For university rules, use search_policies and cite the source file as [source]. "
         "If the student asks to be registered in a course, call register_course directly: "
-        "an advisor reviews every registration before it happens.\n"
+        "an advisor reviews every registration before it happens. "
+        # Stage 13 fix (largest failure category: hallucination)
+        "Only state facts that come from your tools or the student. If the tools do not have the "
+        "information (for example who teaches a course), say you do not know. If the request is "
+        "outside academic advising (weather, shopping, personal advice), politely decline and say "
+        "what you can help with. "
+        # Stage 13 fix 2 (fix 1 caused over-verification: many single lookups, step budget hit)
+        "Be efficient: to see which courses a student can take or what is offered in a semester, "
+        "call list_eligible_courses or get_timetable once instead of get_course for every course, "
+        "and never repeat a tool call you already made.\n"
         f"What you know about this student from earlier conversations: {profile}"
     )
     history = state["messages"]

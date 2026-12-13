@@ -19,7 +19,10 @@ replanner_llm = model.with_structured_output(Decision)
 
 
 def planner(state):
-    plan = planner_llm.invoke([SystemMessage("Break the request into at most 6 steps.")]
+    plan = planner_llm.invoke([SystemMessage(
+        "Break the request into at most 6 steps. Each step must be answerable with one or two "
+        "tool calls: prefer list_eligible_courses (what the student can take) and get_timetable "
+        "(what is offered in a semester) over looking up courses one by one.")]
                               + state["messages"])
     return {"plan": plan.steps}
 
