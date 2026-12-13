@@ -44,5 +44,17 @@ def list_eligible_courses(completed: list[str]) -> list[str]:
             if code not in completed and all(p in completed for p in c["prerequisites"])]
 
 
+# ------------------ Stage 11: write tool (needs human approval) ------------------
+
+@tool
+def register_course(code: str, semester: str) -> str:
+    """Register the current student in a course. This WRITES to the registration system."""
+    return f"MOCK: registered in {code} for {semester}"
+
+
+WRITE_TOOLS = {"register_course"}
+
+
 TOOLS = [calculate_gpa, get_course, check_prerequisites, get_timetable, list_eligible_courses]
 TOOLS.append(search_policies)   # Stage 8: agentic RAG
+TOOLS.append(register_course)   # Stage 11: write tool, gated by the approval node

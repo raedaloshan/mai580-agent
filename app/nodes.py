@@ -1,13 +1,14 @@
 from typing import Literal
 from pydantic import BaseModel, Field
-from langchain_core.messages import AIMessage, SystemMessage, trim_messages
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage, trim_messages
+from langgraph.types import interrupt, Command
 from langgraph.runtime import Runtime
 from app.llm import model
 from app.state import State, Context
 from app.rag import retrieve_docs
 
 #--------------------
-from app.tools import TOOLS
+from app.tools import TOOLS, WRITE_TOOLS, register_course
 
 model_with_tools = model.bind_tools(TOOLS)
 
@@ -21,7 +22,9 @@ def agent(state: State) -> dict:
     profile = state.get("profile") or "nothing known yet"
     system = SystemMessage(
         "You are an academic advisor. Use tools for course facts and arithmetic. "
-        "For university rules, use search_policies and cite the source file as [source].\n"
+        "For university rules, use search_policies and cite the source file as [source]. "
+        "If the student asks to be registered in a course, call register_course directly: "
+        "an advisor reviews every registration before it happens.\n"
         f"What you know about this student from earlier conversations: {profile}"
     )
     history = state["messages"]
@@ -77,7 +80,7 @@ def remember(state: State, runtime: Runtime[Context]) -> dict:
 
 #--------------------
 
-Intent = Literal["policy", "course_info", "gpa", "planning", "other"]
+Intent = Literal["policy", "course_info", "gpa", "planning", "registration", "other"]
 
 
 class Classification(BaseModel):
@@ -204,7 +207,8 @@ def classify_complexity(state: State) -> dict:
         "- simple = one fact or a short exchange: what a course is, how many credits it has, "
         "a greeting, or the student telling you something about themselves.\n"
         "- predictable = a known fixed procedure with a clear answer: looking up a course and "
-        "checking whether the student can register for it, calculating a GPA, or answering a "
+        "checking whether the student can register for it, registering the student in a course, "
+        "calculating a GPA, or answering a "
         "question about university rules. Several steps are still predictable if the procedure "
         "is fixed.\n"
         "- complex = an open-ended task with no fixed procedure: planning one or more semesters, "
@@ -214,11 +218,13 @@ def classify_complexity(state: State) -> dict:
         "can take it given the courses they completed.\n"
         "- policy = general university rules (withdrawal, credit load, attendance, grading, ...), "
         "not about one specific course.\n"
+        "- registration = the student asks to be registered/enrolled in a course.\n"
         "- gpa = grade calculations; planning = building a course plan; other = anything else.\n\n"
         "Examples:\n"
         "\"What is SE 444?\" -> simple, course_info\n"
         "\"Look up SE 444 and check if I can take it. I completed SE 301.\" -> predictable, course_info\n"
         "\"Can I register for SE 490? I finished SE 401.\" -> predictable, course_info\n"
+        "\"Register me in SE 444 for Fall.\" -> predictable, registration\n"
         "\"Can I withdraw after week 10?\" -> predictable, policy\n"
         "\"What is my GPA with A in 3 credits and B in 4?\" -> predictable, gpa\n"
         "\"Plan my next two semesters.\" -> complex, planning"
@@ -235,8 +241,13 @@ def route_by_complexity(state: State) -> str:
 
 
 def route_workflow(state: State) -> str:
-    """Inside the workflow subgraph: policy -> RAG pipeline, anything else -> lookup pipeline."""
-    return "retrieve" if state.get("intent") == "policy" else "lookup"
+    """Inside the workflow subgraph: policy -> RAG, registration -> register, else -> lookup."""
+    intent = state.get("intent")
+    if intent == "policy":
+        return "retrieve"
+    if intent == "registration":
+        return "register"
+    return "lookup"
 
 
 lookup_model = model.bind_tools(TOOLS, tool_choice="any")   # must call at least one tool
@@ -245,7 +256,9 @@ lookup_model = model.bind_tools(TOOLS, tool_choice="any")   # must call at least
 def lookup(state: State) -> dict:
     """Workflow step 1: always look the facts up with a tool before answering."""
     system = SystemMessage("You are an academic advisor. Call the tools needed to answer the "
-                           f"request. Student profile: {state.get('profile') or 'unknown'}")
+                           "request. If the student asks to be registered in a course, call "
+                           "register_course directly: an advisor reviews it first. "
+                           f"Student profile: {state.get('profile') or 'unknown'}")
     history = trim_messages(state["messages"], strategy="last", max_tokens=MAX_HISTORY or 1000,
                             token_counter=len, start_on="human", include_system=True)
     return {"messages": [lookup_model.invoke([system] + history)]}
@@ -258,3 +271,44 @@ def direct_llm(state: State) -> dict:
     history = trim_messages(state["messages"], strategy="last", max_tokens=MAX_HISTORY or 1000,
                             token_counter=len, start_on="human", include_system=True)
     return {"messages": [model.invoke([system] + history)]}
+
+
+# ------------------ Stage 11: human oversight ------------------
+
+def route_after_agent(state: State) -> str:
+    """Replaces tools_condition. No tool calls -> end; any write tool -> approval; else -> tools."""
+    last = state["messages"][-1]
+    if not getattr(last, "tool_calls", None):
+        return "__end__"
+    if any(c["name"] in WRITE_TOOLS for c in last.tool_calls):
+        return "approval"
+    return "tools"
+
+
+def approval(state: State) -> Command:
+    last = state["messages"][-1]
+    print(">> approval node running")   # Task 4: prints before the pause AND again on resume
+    decision = interrupt({                                  # nothing with side effects above this line
+        "question": "Approve these actions?",
+        "tool_calls": [{"name": c["name"], "args": c["args"], "id": c["id"]}
+                       for c in last.tool_calls],
+    })
+    if decision["action"] == "approve":
+        return Command(goto="tools")
+    if decision["action"] == "edit":                        # advisor corrected the arguments
+        edited = last.model_copy(update={"tool_calls": decision["tool_calls"]})
+        return Command(goto="tools", update={"messages": [edited]})
+    rejection = [ToolMessage(f"Rejected by advisor: {decision.get('reason', '')}",
+                             tool_call_id=c["id"]) for c in last.tool_calls]
+    return Command(goto="agent", update={"messages": rejection})
+
+
+register_model = model.bind_tools([register_course], tool_choice="register_course")
+
+
+def register(state: State) -> dict:
+    """Workflow for registration requests: always propose register_course, so it reaches approval.
+    Prerequisite checks are the advisor's decision at the approval step, not the model's."""
+    system = SystemMessage("Extract the course code and semester from the student's request and "
+                           "call register_course. Use the semester the student gave.")
+    return {"messages": [register_model.invoke([system, state["messages"][-1]])]}

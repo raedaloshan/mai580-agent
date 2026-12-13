@@ -10,12 +10,16 @@ Commands:
   /forget       delete this student's long-term profile
   exit | quit   leave
 
+Write actions (e.g. register_course) pause for approval: approve / reject / edit.
+A pending approval survives a restart: run  python run.py <thread_id>  to answer it.
+
 Resume a conversation after a restart:  python run.py <thread_id>
 """
 import sys
 import uuid
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
 from app.graph import build_graph, run_graph
 from app.state import Context
 
@@ -36,6 +40,47 @@ def show_state(graph, config, ns):
     print("profile>", item.value if item else "(empty)")
 
 
+def pending_interrupts(graph, config):
+    """Interrupts waiting on this thread (also those raised inside subgraphs)."""
+    snap = graph.get_state(config, subgraphs=True)
+    found = list(getattr(snap, "interrupts", ()))
+    for task in snap.tasks:
+        found += list(task.interrupts)
+    return found
+
+
+def ask_decision(request):
+    """Show the paused tool calls and ask the advisor what to do."""
+    print("APPROVAL NEEDED:", request["question"])
+    for c in request["tool_calls"]:
+        print(f"   {c['name']}({c['args']})")
+    while True:
+        answer = input("approve / reject / edit? ").strip().lower()
+        if answer == "approve":
+            return {"action": "approve"}
+        if answer == "reject":
+            return {"action": "reject", "reason": input("reason> ").strip()}
+        if answer == "edit":
+            calls = []
+            for c in request["tool_calls"]:
+                args = dict(c["args"])
+                for key, value in args.items():
+                    new = input(f"   {c['name']}.{key} [{value}] (Enter to keep)> ").strip()
+                    if new:
+                        args[key] = new
+                calls.append({"name": c["name"], "args": args, "id": c["id"], "type": "tool_call"})
+            return {"action": "edit", "tool_calls": calls}
+        print("please type approve, reject or edit")
+
+
+def handle_interrupts(graph, result, config, context):
+    """Stage 11: while the run is paused, ask for a decision and resume the same thread."""
+    while "__interrupt__" in result:
+        decision = ask_decision(result["__interrupt__"][0].value)
+        result = run_graph(graph, Command(resume=decision), config, context)
+    return result
+
+
 with SqliteSaver.from_conn_string("memory.db") as saver:
     graph = build_graph(checkpointer=saver)
 
@@ -47,6 +92,12 @@ with SqliteSaver.from_conn_string("memory.db") as saver:
 
     config = make_config(sys.argv[1] if len(sys.argv) > 1 else None)
     print("thread:", config["configurable"]["thread_id"])
+
+    pending = pending_interrupts(graph, config)          # e.g. after a restart
+    if pending:
+        print("This thread has a pending approval.")
+        out = handle_interrupts(graph, {"__interrupt__": pending}, config, context)
+        print("agent>", out["messages"][-1].content)
 
     while True:
         question = input("you> ").strip()
@@ -71,4 +122,5 @@ with SqliteSaver.from_conn_string("memory.db") as saver:
             continue
 
         out = run_graph(graph, {"messages": [HumanMessage(question)]}, config, context)
+        out = handle_interrupts(graph, out, config, context)
         print("agent>", out["messages"][-1].content)

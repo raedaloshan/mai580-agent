@@ -11,24 +11,29 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import StateGraph, START, END
-from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.prebuilt import ToolNode
 from langgraph.store.memory import InMemoryStore
 from app.state import State, Context
 from app.tools import TOOLS
 from app.nodes import (agent, load_profile, remember, retrieve, grounded_answer,
-                       classify_complexity, route_by_complexity, route_workflow, lookup, direct_llm)
+                       classify_complexity, route_by_complexity, route_workflow, lookup, direct_llm,
+                       route_after_agent, approval, register)
 from app.planning import planner, make_executor, replanner, should_continue
 
 
 # ---------------- subgraph builders ----------------
+
+# Stage 11: after the model, read tools run directly; write tools go through approval first.
+AFTER_AGENT = {"tools": "tools", "approval": "approval", "__end__": END}
 
 def build_agent_graph():
     """Stage 5 ReAct agent (agent <-> tools), compiled without a checkpointer."""
     builder = StateGraph(State)
     builder.add_node("agent", agent)
     builder.add_node("tools", ToolNode(TOOLS))
+    builder.add_node("approval", approval, destinations=("tools", "agent"))   # Stage 11
     builder.add_edge(START, "agent")
-    builder.add_conditional_edges("agent", tools_condition)
+    builder.add_conditional_edges("agent", route_after_agent, AFTER_AGENT)
     builder.add_edge("tools", "agent")
     return builder.compile()
 
@@ -37,7 +42,9 @@ def build_workflow_graph():
     """Predictable requests, fixed pipelines.
 
     policy -> retrieve -> grounded_answer            (Stage 8 workflow RAG)
+    registration -> register (forced register_course) -> approval -> tools -> agent
     other  -> lookup (forced tool call) -> tools -> agent <-> tools   (look up first, then answer)
+    Any write tool call goes through approval (interrupt) before tools.
     """
     builder = StateGraph(State)
     builder.add_node("retrieve", retrieve)
@@ -45,12 +52,16 @@ def build_workflow_graph():
     builder.add_node("lookup", lookup)
     builder.add_node("tools", ToolNode(TOOLS))
     builder.add_node("agent", agent)
-    builder.add_conditional_edges(START, route_workflow, {"retrieve": "retrieve", "lookup": "lookup"})
+    builder.add_node("approval", approval, destinations=("tools", "agent"))   # Stage 11
+    builder.add_node("register", register)                                     # Stage 11
+    builder.add_conditional_edges(START, route_workflow,
+                                  {"retrieve": "retrieve", "lookup": "lookup", "register": "register"})
+    builder.add_conditional_edges("register", route_after_agent, AFTER_AGENT)  # -> approval
     builder.add_edge("retrieve", "grounded_answer")
     builder.add_edge("grounded_answer", END)
-    builder.add_edge("lookup", "tools")
+    builder.add_conditional_edges("lookup", route_after_agent, AFTER_AGENT)   # writes need approval here too
     builder.add_edge("tools", "agent")
-    builder.add_conditional_edges("agent", tools_condition)
+    builder.add_conditional_edges("agent", route_after_agent, AFTER_AGENT)
     return builder.compile()
 
 
