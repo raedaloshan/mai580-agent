@@ -16,9 +16,11 @@ class State(TypedDict, total=False):
     plan: list[str]                                              # Stage 9: steps still to do
     past_steps: Annotated[list[tuple[str, str]], operator.add]   # Stage 9: (step, result) pairs done
     complexity: str    # Stage 10: simple / predictable / complex
+    safety_status: str  # Stage 14: ok / blocked / tool_denied
     # later stages add fields here — never create a second state class
 
 
 @dataclass
 class Context:
     user_id: str            # Stage 7: set by the app after login, never by the model
+    role: str = "student"   # Stage 14: decides which tools are allowed (least privilege by default)

@@ -1,11 +1,12 @@
 from pathlib import Path
-from dotenv import load_dotenv        
+from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_core.tools import tool
 from langchain_openai import OpenAIEmbeddings
 
-load_dotenv()
+load_dotenv()   # rag.py can be imported before app/llm.py, so load the API key here too
+
 POLICY_DIR = Path(__file__).resolve().parent.parent / "data" / "policies"
 
 
@@ -30,4 +31,6 @@ def retrieve_docs(query: str, k: int = 4) -> list[dict]:
 @tool
 def search_policies(query: str) -> list[dict]:
     """Search university regulations. Returns passages with their source file names."""
-    return retrieve_docs(query)
+    from app.guards import sanitize_tool_output          # Stage 14 (lazy: avoids an import cycle)
+    return [{"source": d["source"], "text": sanitize_tool_output(d["text"])}
+            for d in retrieve_docs(query)]

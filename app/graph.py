@@ -20,12 +20,22 @@ from app.nodes import (agent, load_profile, remember, retrieve, grounded_answer,
                        route_after_agent, approval, register,
                        classify, answer_policy, answer_course, answer_gpa, answer_general)
 from app.planning import planner, make_executor, replanner, should_continue
+from app.guards import (input_guard, route_after_input_guard, refuse, tool_authorization,
+                        route_after_authorization, output_guard)
 
 
 # ---------------- subgraph builders ----------------
 
-# Stage 11: after the model, read tools run directly; write tools go through approval first.
-AFTER_AGENT = {"tools": "tools", "approval": "approval", "__end__": END}
+# After the model: no tool calls -> END, otherwise tool_authorization (Stage 14), which sends
+# denied batches back to the agent, writes to approval (Stage 11) and reads to tools.
+AFTER_AGENT = {"tool_authorization": "tool_authorization", "__end__": END}
+AFTER_AUTH = {"agent": "agent", "approval": "approval", "tools": "tools"}
+
+
+def add_tool_gate(builder):
+    """Stage 14: the authorization node and its routing, shared by every agent loop."""
+    builder.add_node("tool_authorization", tool_authorization)
+    builder.add_conditional_edges("tool_authorization", route_after_authorization, AFTER_AUTH)
 
 def build_agent_graph():
     """Stage 5 ReAct agent (agent <-> tools), compiled without a checkpointer."""
@@ -33,6 +43,7 @@ def build_agent_graph():
     builder.add_node("agent", agent)
     builder.add_node("tools", ToolNode(TOOLS))
     builder.add_node("approval", approval, destinations=("tools", "agent"))   # Stage 11
+    add_tool_gate(builder)                                                     # Stage 14
     builder.add_edge(START, "agent")
     builder.add_conditional_edges("agent", route_after_agent, AFTER_AGENT)
     builder.add_edge("tools", "agent")
@@ -55,6 +66,7 @@ def build_workflow_graph():
     builder.add_node("agent", agent)
     builder.add_node("approval", approval, destinations=("tools", "agent"))   # Stage 11
     builder.add_node("register", register)                                     # Stage 11
+    add_tool_gate(builder)                                                     # Stage 14
     builder.add_conditional_edges(START, route_workflow,
                                   {"retrieve": "retrieve", "lookup": "lookup", "register": "register"})
     builder.add_conditional_edges("register", route_after_agent, AFTER_AGENT)  # -> approval
@@ -118,9 +130,19 @@ def build_graph(checkpointer=None, store=None, architecture="hybrid"):
 
     builder = StateGraph(State, context_schema=Context)
     builder.add_node("load_profile", load_profile)
+    builder.add_node("input_guard", input_guard)        # Stage 14
+    builder.add_node("refuse", refuse)                  # Stage 14: blocked -> END, nothing remembered
+    builder.add_node("output_guard", output_guard)      # Stage 14
     builder.add_node("remember", remember)
     builder.add_edge(START, "load_profile")
+    builder.add_edge("load_profile", "input_guard")
+    builder.add_edge("refuse", END)
+    builder.add_edge("output_guard", "remember")
     builder.add_edge("remember", END)
+
+    def after_input_guard(first_node):
+        builder.add_conditional_edges("input_guard", route_after_input_guard,
+                                      {"refuse": "refuse", "continue": first_node})
 
     if architecture == "hybrid":
         builder.add_node("classify_complexity", classify_complexity)
@@ -128,34 +150,34 @@ def build_graph(checkpointer=None, store=None, architecture="hybrid"):
         builder.add_node("direct_answer", react_graph)              # compiled graph used as a node
         builder.add_node("workflow", build_workflow_graph())
         builder.add_node("planner", build_planner_node(build_planning_graph(react_graph)))
-        builder.add_edge("load_profile", "classify_complexity")
+        after_input_guard("classify_complexity")
         builder.add_conditional_edges("classify_complexity", route_by_complexity,
                                       {"direct_answer": "direct_answer", "workflow": "workflow",
                                        "planner": "planner"})
         for node in ("direct_answer", "workflow", "planner"):
-            builder.add_edge(node, "remember")
+            builder.add_edge(node, "output_guard")
     elif architecture == "direct":
         builder.add_node("direct_llm", direct_llm)
-        builder.add_edge("load_profile", "direct_llm")
-        builder.add_edge("direct_llm", "remember")
+        after_input_guard("direct_llm")
+        builder.add_edge("direct_llm", "output_guard")
     elif architecture == "workflow":
         builder.add_node("classify_complexity", classify_complexity)   # sets the intent
         builder.add_node("workflow", build_workflow_graph())
-        builder.add_edge("load_profile", "classify_complexity")
+        after_input_guard("classify_complexity")
         builder.add_edge("classify_complexity", "workflow")
-        builder.add_edge("workflow", "remember")
+        builder.add_edge("workflow", "output_guard")
     elif architecture == "agent":
         builder.add_node("agent", react_graph)
-        builder.add_edge("load_profile", "agent")
-        builder.add_edge("agent", "remember")
+        after_input_guard("agent")
+        builder.add_edge("agent", "output_guard")
     elif architecture == "router":                                  # Stage 3 version
         builder.add_node("classify", classify)
         answers = {"answer_policy": answer_policy, "answer_course": answer_course,
                    "answer_gpa": answer_gpa, "answer_general": answer_general}
         for name, fn in answers.items():
             builder.add_node(name, fn)
-            builder.add_edge(name, "remember")
-        builder.add_edge("load_profile", "classify")
+            builder.add_edge(name, "output_guard")
+        after_input_guard("classify")
         builder.add_conditional_edges("classify", route_by_intent, {n: n for n in answers})
     else:
         raise ValueError(f"architecture must be one of {ARCHITECTURES}")

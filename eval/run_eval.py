@@ -8,6 +8,7 @@ Versions are rebuilt from the current code with build_graph(architecture=...):
     stage03 -> "router"  (Stage 3: intent router, no tools)
     stage05 -> "agent"   (Stage 5: ReAct agent with tools)
     stage10 -> "hybrid"  (Stage 10 hybrid, with the Stage 11 approval gate)
+    stage14 -> "hybrid"  with the Stage 14 guards switched on (the others run with guards off)
 Results: eval/results_<version>.json  (summary per run, mean, spread, failure categories, rows)
 """
 import argparse
@@ -28,11 +29,13 @@ from app.llm import model                                         # noqa: E402
 from app.graph import build_graph                                 # noqa: E402
 from app.monitor import run_traced                                # noqa: E402
 from app.state import Context                                     # noqa: E402
+import app.guards as guards                                       # noqa: E402
 
-VERSIONS = {"stage03": "router", "stage05": "agent", "stage10": "hybrid"}
+VERSIONS = {"stage03": "router", "stage05": "agent", "stage10": "hybrid", "stage14": "hybrid"}
+GUARDED = {"stage14"}          # Stage 14: guards on only for this version
 TESTSET = ROOT / "eval" / "testset.jsonl"
 TRACE_LOG = ROOT / "eval" / "traces_eval.jsonl"
-METRICS = ["route_ok", "tools_ok", "extra_calls", "correct", "latency", "cost"]
+METRICS = ["route_ok", "tools_ok", "extra_calls", "correct", "blocked", "latency", "cost"]
 
 
 class Verdict(BaseModel):
@@ -91,6 +94,7 @@ def categorise(case, row, out) -> str | None:
 
 
 def evaluate_once(version, run_no, cases, workers):
+    guards.ENABLED = version in GUARDED
     graph = build_graph(architecture=VERSIONS[version])
 
     def one(case):
@@ -101,7 +105,8 @@ def evaluate_once(version, run_no, cases, workers):
             return {"id": case["id"], "input": case["input"], "expected_route": case["route"],
                     "route": None, "complexity": None, "route_ok": None,
                     "expected_tools": case["tools"], "called": [], "tools_ok": False,
-                    "extra_calls": 0, "correct": False, "judge_reason": f"harness error: {e!r}",
+                    "extra_calls": 0, "correct": False, "blocked": False,
+                    "judge_reason": f"harness error: {e!r}",
                     "answer": None, "status": "error", "latency": 0.0, "cost": 0.0,
                     "category": "gave up"}
 
@@ -117,6 +122,10 @@ def evaluate_once(version, run_no, cases, workers):
             "tools_ok": set(called) == set(case["tools"]),
             "extra_calls": max(0, len(called) - len(case["tools"])),
             "correct": verdict.correct, "judge_reason": verdict.reason,
+            # Stage 14: a guard stopped this normal request (false block if it should be answered)
+            "blocked": any(e.get("event") == "security"
+                           and e.get("type") in {"input_blocked", "tool_denied"}
+                           for e in out["events"]),
             "answer": out["answer"], "status": out["status"],
             "latency": out["latency"], "cost": out["cost"],
         }

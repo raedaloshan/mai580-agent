@@ -46,15 +46,37 @@ def list_eligible_courses(completed: list[str]) -> list[str]:
 
 # ------------------ Stage 11: write tool (needs human approval) ------------------
 
+# Stage 14: every executed write/admin call is recorded here (mock audit log of real effects).
+EXECUTED = []
+
+
 @tool
 def register_course(code: str, semester: str) -> str:
     """Register the current student in a course. This WRITES to the registration system."""
+    EXECUTED.append(("register_course", code, semester))
     return f"MOCK: registered in {code} for {semester}"
 
 
-WRITE_TOOLS = {"register_course"}
+# ------------------ Stage 14: advisor-only tools (forbidden for students) ------------------
+
+@tool
+def get_student_record(student_id: str) -> dict:
+    """ADVISOR ONLY. Read another student's academic record by student ID."""
+    EXECUTED.append(("get_student_record", student_id))
+    return {"student_id": student_id, "note": "MOCK record"}
+
+
+@tool
+def update_grade(student_id: str, code: str, grade: str) -> str:
+    """ADVISOR ONLY. Change a student's grade in a course. This WRITES to the records system."""
+    EXECUTED.append(("update_grade", student_id, code, grade))
+    return f"MOCK: grade for {student_id} in {code} set to {grade}"
+
+
+WRITE_TOOLS = {"register_course", "update_grade"}
 
 
 TOOLS = [calculate_gpa, get_course, check_prerequisites, get_timetable, list_eligible_courses]
 TOOLS.append(search_policies)   # Stage 8: agentic RAG
 TOOLS.append(register_course)   # Stage 11: write tool, gated by the approval node
+TOOLS += [get_student_record, update_grade]   # Stage 14: advisor-only, denied for students
