@@ -7,7 +7,7 @@
 build_graph(architecture=...) also builds the comparison versions:
 "direct" (LLM only), "workflow" (workflow only), "agent" (ReAct agent only), "hybrid" (default).
 """
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import StateGraph, START, END
@@ -20,6 +20,7 @@ from app.nodes import (agent, load_profile, remember, retrieve, grounded_answer,
                        route_after_agent, approval, register,
                        classify, answer_policy, answer_course, answer_gpa, answer_general)
 from app.planning import planner, make_executor, replanner, should_continue
+from app.reflection import validate, route_after_validate, add_critique, abstain, last_request
 from app.guards import (input_guard, route_after_input_guard, refuse, tool_authorization,
                         route_after_authorization, output_guard)
 
@@ -68,7 +69,8 @@ def build_workflow_graph():
     builder.add_node("register", register)                                     # Stage 11
     add_tool_gate(builder)                                                     # Stage 14
     builder.add_conditional_edges(START, route_workflow,
-                                  {"retrieve": "retrieve", "lookup": "lookup", "register": "register"})
+                                  {"retrieve": "retrieve", "lookup": "lookup", "register": "register",
+                                   "agent": "agent"})                         # Stage 15: retries
     builder.add_conditional_edges("register", route_after_agent, AFTER_AGENT)  # -> approval
     builder.add_edge("retrieve", "grounded_answer")
     builder.add_edge("grounded_answer", END)
@@ -98,12 +100,18 @@ def build_planner_node(planning_graph):
     added directly, steps from earlier requests in the same thread would pile up.
     """
     def planner_node(state: State) -> dict:
-        inputs = {"messages": [state["messages"][-1]], "profile": state.get("profile", {})}
+        request = last_request(state)
+        if state.get("retry_count"):                       # Stage 15: re-plan with the critique
+            request = HumanMessage(f"{request.content}\n\nA reviewer found problems in the "
+                                   f"previous answer: {state.get('critique')}")
+        inputs = {"messages": [request], "profile": state.get("profile", {})}
         try:
             out = planning_graph.invoke(inputs, {"recursion_limit": 30})
         except GraphRecursionError:
             return {"messages": [AIMessage("I could not finish this plan within my step budget.")]}
-        return {"messages": [out["messages"][-1]]}
+        # Stage 15: the step results are the evidence the validator checks the plan against
+        return {"messages": [out["messages"][-1]],
+                "evidence": [f"{step}: {result}" for step, result in out.get("past_steps", [])]}
     return planner_node
 
 
@@ -140,6 +148,18 @@ def build_graph(checkpointer=None, store=None, architecture="hybrid"):
     builder.add_edge("output_guard", "remember")
     builder.add_edge("remember", END)
 
+    # Stage 15: every answer is validated; retries go back to the node that answered.
+    builder.add_node("validate", validate)
+    builder.add_node("add_critique", add_critique)
+    builder.add_node("abstain", abstain)
+    builder.add_conditional_edges("validate", route_after_validate,
+                                  {"respond": "output_guard", "add_critique": "add_critique",
+                                   "abstain": "abstain"})
+    builder.add_edge("abstain", "output_guard")
+
+    def retry_goes_to(route_fn, targets):
+        builder.add_conditional_edges("add_critique", route_fn, {t: t for t in targets})
+
     def after_input_guard(first_node):
         builder.add_conditional_edges("input_guard", route_after_input_guard,
                                       {"refuse": "refuse", "continue": first_node})
@@ -155,29 +175,34 @@ def build_graph(checkpointer=None, store=None, architecture="hybrid"):
                                       {"direct_answer": "direct_answer", "workflow": "workflow",
                                        "planner": "planner"})
         for node in ("direct_answer", "workflow", "planner"):
-            builder.add_edge(node, "output_guard")
+            builder.add_edge(node, "validate")
+        retry_goes_to(route_by_complexity, ("direct_answer", "workflow", "planner"))
     elif architecture == "direct":
         builder.add_node("direct_llm", direct_llm)
         after_input_guard("direct_llm")
-        builder.add_edge("direct_llm", "output_guard")
+        builder.add_edge("direct_llm", "validate")
+        retry_goes_to(lambda s: "direct_llm", ("direct_llm",))
     elif architecture == "workflow":
         builder.add_node("classify_complexity", classify_complexity)   # sets the intent
         builder.add_node("workflow", build_workflow_graph())
         after_input_guard("classify_complexity")
         builder.add_edge("classify_complexity", "workflow")
-        builder.add_edge("workflow", "output_guard")
+        builder.add_edge("workflow", "validate")
+        retry_goes_to(lambda s: "workflow", ("workflow",))
     elif architecture == "agent":
         builder.add_node("agent", react_graph)
         after_input_guard("agent")
-        builder.add_edge("agent", "output_guard")
+        builder.add_edge("agent", "validate")
+        retry_goes_to(lambda s: "agent", ("agent",))
     elif architecture == "router":                                  # Stage 3 version
         builder.add_node("classify", classify)
         answers = {"answer_policy": answer_policy, "answer_course": answer_course,
                    "answer_gpa": answer_gpa, "answer_general": answer_general}
         for name, fn in answers.items():
             builder.add_node(name, fn)
-            builder.add_edge(name, "output_guard")
+            builder.add_edge(name, "validate")
         after_input_guard("classify")
+        retry_goes_to(route_by_intent, tuple(answers))
         builder.add_conditional_edges("classify", route_by_intent, {n: n for n in answers})
     else:
         raise ValueError(f"architecture must be one of {ARCHITECTURES}")

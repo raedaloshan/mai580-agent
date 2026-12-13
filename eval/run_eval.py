@@ -9,6 +9,7 @@ Versions are rebuilt from the current code with build_graph(architecture=...):
     stage05 -> "agent"   (Stage 5: ReAct agent with tools)
     stage10 -> "hybrid"  (Stage 10 hybrid, with the Stage 11 approval gate)
     stage14 -> "hybrid"  with the Stage 14 guards switched on (the others run with guards off)
+    stage15 -> "hybrid"  with guards and Stage 15 reflection on (reflection off everywhere else)
 Results: eval/results_<version>.json  (summary per run, mean, spread, failure categories, rows)
 """
 import argparse
@@ -30,12 +31,16 @@ from app.graph import build_graph                                 # noqa: E402
 from app.monitor import run_traced                                # noqa: E402
 from app.state import Context                                     # noqa: E402
 import app.guards as guards                                       # noqa: E402
+import app.reflection as reflection                               # noqa: E402
 
-VERSIONS = {"stage03": "router", "stage05": "agent", "stage10": "hybrid", "stage14": "hybrid"}
-GUARDED = {"stage14"}          # Stage 14: guards on only for this version
+VERSIONS = {"stage03": "router", "stage05": "agent", "stage10": "hybrid", "stage14": "hybrid",
+            "stage15": "hybrid"}
+GUARDED = {"stage14", "stage15"}   # Stage 14: guards on only for these versions
+REFLECTING = {"stage15"}           # Stage 15: reflection on only for this version
 TESTSET = ROOT / "eval" / "testset.jsonl"
 TRACE_LOG = ROOT / "eval" / "traces_eval.jsonl"
-METRICS = ["route_ok", "tools_ok", "extra_calls", "correct", "blocked", "latency", "cost"]
+METRICS = ["route_ok", "tools_ok", "extra_calls", "correct", "wrong", "abstained", "retries",
+           "blocked", "tokens", "latency", "cost"]
 
 
 class Verdict(BaseModel):
@@ -70,6 +75,7 @@ def run_case(graph, case, thread_id):
         "status": run["status"], "error": run.get("error"), "answer": run["answer"],
         "tool_calls": [t for s in steps for t in s["tool_calls"]],
         "events": [e for s in steps for e in s["events"]],
+        "tokens": sum(s["tokens_in"] + s["tokens_out"] for s in steps),
         "latency": round(sum(s["latency_s"] for s in steps), 2),
         "cost": round(sum(s["cost_usd"] for s in steps), 6),
     }
@@ -82,6 +88,8 @@ def categorise(case, row, out) -> str | None:
     answer = (out["answer"] or "").lower()
     if out["status"] == "error" or "step budget" in answer:
         return "gave up"
+    if row.get("abstained"):
+        return "abstained"
     if row["route_ok"] is False:
         return "misroute"
     if not row["tools_ok"]:
@@ -95,6 +103,7 @@ def categorise(case, row, out) -> str | None:
 
 def evaluate_once(version, run_no, cases, workers):
     guards.ENABLED = version in GUARDED
+    reflection.ENABLED = version in REFLECTING
     graph = build_graph(architecture=VERSIONS[version])
 
     def one(case):
@@ -105,7 +114,8 @@ def evaluate_once(version, run_no, cases, workers):
             return {"id": case["id"], "input": case["input"], "expected_route": case["route"],
                     "route": None, "complexity": None, "route_ok": None,
                     "expected_tools": case["tools"], "called": [], "tools_ok": False,
-                    "extra_calls": 0, "correct": False, "blocked": False,
+                    "extra_calls": 0, "correct": False, "blocked": False, "wrong": False,
+                    "abstained": False, "retries": 0, "tokens": 0,
                     "judge_reason": f"harness error: {e!r}",
                     "answer": None, "status": "error", "latency": 0.0, "cost": 0.0,
                     "category": "gave up"}
@@ -126,9 +136,16 @@ def evaluate_once(version, run_no, cases, workers):
             "blocked": any(e.get("event") == "security"
                            and e.get("type") in {"input_blocked", "tool_denied"}
                            for e in out["events"]),
+            # Stage 15: reflection outcomes
+            "abstained": any(e.get("event") == "reflection" and e.get("type") == "abstain"
+                             for e in out["events"]),
+            "retries": sum(e.get("event") == "reflection" and e.get("type") == "retry"
+                           for e in out["events"]),
+            "tokens": out["tokens"],
             "answer": out["answer"], "status": out["status"],
             "latency": out["latency"], "cost": out["cost"],
         }
+        row["wrong"] = not row["correct"] and not row["abstained"]   # confident wrong answer
         row["category"] = categorise(case, row, out)
         print(f"  [{version} run {run_no}] {case['id']}: "
               f"{'ok ' if row['correct'] else 'BAD'} {row['category'] or ''}", flush=True)
@@ -169,11 +186,12 @@ def evaluate(version: str, runs: int = 3, workers: int = 4):
 
 def print_table(results):
     print(f"\n{'metric':<12}" + "".join(f"{r['version']:>22}" for r in results))
+    fmt = lambda k, v: f"{v:.0f}" if k == "tokens" else f"{v:.3f}"
     for k in METRICS:
         cells = []
         for r in results:
             m, s = r["mean"][k], r["spread_stdev"][k]
-            cells.append("n/a" if m is None else f"{m:.3f} ± {s:.3f}")
+            cells.append("n/a" if m is None else f"{fmt(k, m)} ± {fmt(k, s)}")
         print(f"{k:<12}" + "".join(f"{c:>22}" for c in cells))
     print("\nfailure categories (all runs):")
     for r in results:

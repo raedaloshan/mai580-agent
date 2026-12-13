@@ -17,6 +17,10 @@ class State(TypedDict, total=False):
     past_steps: Annotated[list[tuple[str, str]], operator.add]   # Stage 9: (step, result) pairs done
     complexity: str    # Stage 10: simple / predictable / complex
     safety_status: str  # Stage 14: ok / blocked / tool_denied
+    evaluation_score: float   # Stage 15: 1.0 supported, 0.0 not
+    critique: list[str]       # Stage 15: unsupported claims found by the validator
+    retry_count: int          # Stage 15: reset to 0 at the start of each request
+    evidence: list[str]       # Stage 15: planner step results, used as evidence
     # later stages add fields here — never create a second state class
 
 
